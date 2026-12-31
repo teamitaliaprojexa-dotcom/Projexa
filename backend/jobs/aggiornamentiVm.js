@@ -12,6 +12,8 @@
 //   4. controllo dei servizi (gli stessi della pagina Monitor) dopo l'aggiornamento e, se c'è
 //      stato, dopo il riavvio;
 //   5. notifica in campanella con l'esito al proprietario della schedulazione (utente_config).
+// Un repository di terze parti irraggiungibile viene saltato (non blocca gli altri) e segnalato
+// nella notifica: si disattiva da Monitor › Aggiornamenti.
 // Il riavvio parte con «shutdown -r +1»: il job finisce e lo schedulatore ne registra l'esito.
 // Prima si scrive MARCATORE (in /var/tmp, che sopravvive al riavvio): all'avvio del server
 // completaDopoRiavvio() controlla i servizi, manda la seconda notifica e lo cancella.
@@ -19,7 +21,7 @@
 import fs from 'fs';
 import { execFile } from 'child_process';
 import db from '../config/database.js';
-import { sudoDnf, riavvioNecessario, statoInstallazione, serviceUnits, serviceStates } from '../routes/vm-monitor.js';
+import { sudoDnf, riavvioNecessario, statoInstallazione, serviceUnits, serviceStates, opzioniRepoSaltabili, repoSaltatiDa } from '../routes/vm-monitor.js';
 import { vmOccupata } from '../config/precedenzaVm.js';
 import { fileRiunioniAttive } from './filaRiunione.js';
 import { notificaSistema } from './notifiche.js';
@@ -97,18 +99,21 @@ export async function eseguiAggiornamentiVm(riga) {
   }
   const log = [];
   const escludi = ESCLUSI.map((p) => `--exclude=${p}`);
+  const opzioni = opzioniRepoSaltabili();
 
   // 1. Sicurezza (senza PostgreSQL, Caddy, Node.js).
-  const sic = await sudoDnf(['upgrade', '--security', '-y', ...escludi], 45 * 60000);
+  const sic = await sudoDnf(['upgrade', '--security', '-y', ...escludi, ...opzioni], 45 * 60000);
   const outSic = righe(sic);
   const aggSic = pacchettiAggiornati(outSic);
   log.push(`dnf upgrade --security: ${sic.codice === 0 ? 'ok' : `errore (codice ${sic.codice})`}, ${aggSic.length} pacchetti`);
   // 2. Kernel (anche le versioni di sole correzioni): affiancato a quello in uso.
-  const ker = await sudoDnf(['upgrade', '-y', 'kernel-uek*'], 30 * 60000);
+  const ker = await sudoDnf(['upgrade', '-y', 'kernel-uek*', ...opzioni], 30 * 60000);
   const outKer = righe(ker);
   const aggKer = pacchettiAggiornati(outKer);
   log.push(`dnf upgrade kernel-uek*: ${ker.codice === 0 ? 'ok' : `errore (codice ${ker.codice})`}, ${aggKer.length} pacchetti`);
   log.push(...[...outSic, ...outKer].slice(-RIGHE_LOG));
+  const repoSaltati = repoSaltatiDa([...outSic, ...outKer].join('\n')).map((r) => r.id);
+  if (repoSaltati.length) log.push(`Repository non raggiungibili: ${repoSaltati.join(', ')}`);
 
   const errori = [];
   if (sic.codice !== 0) errori.push(`aggiornamenti di sicurezza: ${outSic.filter((l) => /error|errore/i.test(l)).slice(-1)[0] || `codice ${sic.codice}`}`);
@@ -148,18 +153,19 @@ export async function eseguiAggiornamentiVm(riga) {
     `Riavvio della VM: ${riavvio}${motivi.length ? ` (${motivi.join('; ')}): si riprova domenica prossima` : ''}.`,
     fermi.length ? `ATTENZIONE, servizi non attivi: ${fermi.join(', ')}.` : 'Servizi tutti attivi.',
     errori.length ? `Errori: ${errori.join(' | ')}.` : '',
+    repoSaltati.length ? `Repository non raggiungibili: ${repoSaltati.join(', ')} (vedi Monitor › Aggiornamenti).` : '',
     'PostgreSQL, Caddy e Node.js non sono aggiornati in automatico: vedi Monitor › Aggiornamenti.'
   ].filter(Boolean);
   const problemi = errori.length || fermi.length;
-  const titolo = problemi ? 'Aggiornamenti VM: da controllare'
+  const titolo = problemi || repoSaltati.length ? 'Aggiornamenti VM: da controllare'
     : riavvio === 'programmato tra 1 minuto' ? 'Aggiornamenti VM installati, riavvio in corso'
       : aggiornati.length ? 'Aggiornamenti VM installati' : 'Aggiornamenti VM: nulla da installare';
   // Senza novità e senza problemi niente notifica (ogni domenica sarebbe rumore).
-  if (aggiornati.length || problemi || riavvio !== 'non necessario') await notifica(riga, titolo, parti.join(' '));
+  if (aggiornati.length || problemi || repoSaltati.length || riavvio !== 'non necessario') await notifica(riga, titolo, parti.join(' '));
 
-  const riepilogo = `${aggiornati.length} pacchetti aggiornati, riavvio ${riavvio}${fermi.length ? `, servizi fermi: ${fermi.length}` : ''}${errori.length ? `, errori: ${errori.length}` : ''}`;
+  const riepilogo = `${aggiornati.length} pacchetti aggiornati, riavvio ${riavvio}${fermi.length ? `, servizi fermi: ${fermi.length}` : ''}${errori.length ? `, errori: ${errori.length}` : ''}${repoSaltati.length ? `, repository non raggiungibili: ${repoSaltati.join(', ')}` : ''}`;
   console.log(`[AGGIORNAMENTI AUTO] ${riepilogo}`);
-  return { ok: !problemi, riepilogo, aggiornati, riavvio, motivi, serviziFermi: fermi, errori, log };
+  return { ok: !problemi, riepilogo, aggiornati, riavvio, motivi, serviziFermi: fermi, errori, repoSaltati, log };
 }
 
 // All'avvio del server: se il riavvio l'ha fatto questo job, controllo dei servizi e notifica.

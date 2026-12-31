@@ -9,6 +9,7 @@
 import express from 'express';
 import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import { execFile, spawn } from 'child_process';
 import db from '../config/database.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -455,17 +456,74 @@ router.post('/storage/elimina', requireAuth, requireMonitorAccess, express.json(
 // backend (detached, output su file) così un riavvio di PM2 o un deploy non la interrompono;
 // lo stato si ricava dal file (riga finale __ESITO__ <codice>) e dal pid ancora vivo.
 // «Riavvia VM» = sudo shutdown -r +1, solo admin (vedi POST /aggiornamenti/riavvia).
+// Repository di terze parti irraggiungibili (es. pgdg14, dismesso a fine vita di PostgreSQL 14):
+// dnf li salta invece di fermarsi e la pagina li segnala, con il pulsante per disattivarli.
+// I repository di Oracle Linux restano obbligatori: se mancano loro la verifica dà errore.
 const AGG_LOG = '/var/tmp/projexa-aggiornamenti.log';
 const AGG_STATO = '/var/tmp/projexa-aggiornamenti.json'; // { pid, avviato, email }
-let ultimaVerifica = null; // { letto, pacchetti, riavvio, errore }
+let ultimaVerifica = null; // { letto, pacchetti, riavvio, errore, repoSaltati }
 let riavvioProgrammato = null; // { alle, email }: si azzera da solo, al riavvio del backend
 
 export function sudoDnf(args, timeout) {
   return new Promise((resolve) => {
-    execFile('sudo', ['-n', 'dnf', ...args], { timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+    // LC_ALL=C: messaggi di dnf sempre in inglese (repoSaltatiDa e altri li leggono).
+    execFile('sudo', ['-n', 'dnf', ...args], { timeout, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } }, (err, stdout, stderr) => {
       resolve({ codice: err ? (typeof err.code === 'number' ? err.code : -1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') });
     });
   });
+}
+
+// Repository configurati, letti dai file .repo (leggibili da tutti, niente sudo).
+//   protetto = di Oracle Linux: non modificabile dalla pagina e mai saltato;
+//   tecnico  = di prova, debug o sorgenti: dalla pagina non si può attivare.
+const REPO_DIR = '/etc/yum.repos.d';
+const REPO_ID = /^[A-Za-z0-9][\w.:+-]*$/; // niente glob (*) né opzioni (-x) verso dnf
+
+export function elencoRepository() {
+  let file = [];
+  try { file = fs.readdirSync(REPO_DIR).filter((f) => f.endsWith('.repo')).sort(); } catch { return []; }
+  const repo = [];
+  for (const f of file) {
+    let r = null;
+    for (const riga of read(path.join(REPO_DIR, f)).split('\n')) {
+      const sez = /^\[([^\]]+)\]/.exec(riga);
+      if (sez) { r = { id: sez[1].trim(), nome: '', attivo: true, url: '' }; if (r.id !== 'main') repo.push(r); continue; }
+      const kv = /^(\w+)\s*=\s*(.*)$/.exec(riga);
+      if (!r || !kv) continue;
+      const valore = kv[2].trim();
+      if (kv[1] === 'name') r.nome = valore.replace(/\s*-?\s*\(?\$\{?basearch\}?\)?\s*$/, '');
+      else if (kv[1] === 'enabled') r.attivo = /^(1|yes|true|on)$/i.test(valore);
+      else if (/^(baseurl|mirrorlist|metalink)$/.test(kv[1])) r.url += ` ${valore}`;
+    }
+  }
+  return repo.filter((r) => REPO_ID.test(r.id)).map((r) => ({
+    id: r.id,
+    nome: r.nome || r.id,
+    attivo: r.attivo,
+    protetto: /^ol\d+_/i.test(r.id) || /\/OracleLinux\//i.test(r.url),
+    tecnico: /(test|debug|source|srpm|beta|devel)/i.test(r.id)
+  }));
+}
+
+// Opzioni di dnf per saltare i repository di terze parti che non rispondono.
+export function opzioniRepoSaltabili() {
+  return elencoRepository().filter((r) => r.attivo && !r.protetto).map((r) => `--setopt=${r.id}.skip_if_unavailable=1`);
+}
+
+// Repository saltati, dai messaggi di dnf (che con -q non li scrive: non usarlo).
+// dismesso = il server risponde 404/410, cioè non è un guasto momentaneo di rete.
+export function repoSaltatiDa(testo) {
+  const trovati = new Map();
+  let corrente = null;
+  const segna = (id) => { if (!trovati.has(id)) trovati.set(id, { id, codice: null }); return trovati.get(id); };
+  for (const riga of testo.split('\n')) {
+    let m;
+    if ((m = /Errors during downloading metadata for repository '([^']+)'/.exec(riga))) corrente = m[1];
+    else if (corrente && (m = /Status code: (\d+)/.exec(riga))) segna(corrente).codice = Number(m[1]);
+    else if ((m = /Failed to download metadata for repo '([^']+)'/.exec(riga))) { segna(m[1]); corrente = null; }
+    else if ((m = /^Ignoring repositories: (.+)$/.exec(riga.trim()))) m[1].split(',').forEach((x) => segna(x.trim()));
+  }
+  return [...trovati.values()].map((r) => ({ ...r, dismesso: r.codice === 404 || r.codice === 410 }));
 }
 
 // Righe di check-update: «nome.arch  versione  repository» (le altre righe sono intestazioni).
@@ -489,17 +547,19 @@ export async function riavvioNecessario() {
 // Tutti gli aggiornamenti disponibili, con «sicurezza: true» su quelli coperti da un avviso di
 // sicurezza (ELSA). Codici di check-update: 0 = niente, 100 = aggiornamenti disponibili, altro = errore.
 async function verificaAggiornamenti() {
-  const tutti = await sudoDnf(['-q', 'check-update'], 180000);
-  const sic = tutti.codice === 100 ? await sudoDnf(['-q', 'check-update', '--security'], 180000) : { codice: 0, stdout: '' };
+  const opzioni = opzioniRepoSaltabili();
+  const tutti = await sudoDnf(['check-update', ...opzioni], 180000);
+  const sic = tutti.codice === 100 ? await sudoDnf(['check-update', '--security', ...opzioni], 180000) : { codice: 0, stdout: '', stderr: '' };
+  const repoSaltati = repoSaltatiDa(`${tutti.stderr}\n${tutti.stdout}\n${sic.stderr}\n${sic.stdout}`);
   const ko = [tutti, sic].find((r) => r.codice !== 0 && r.codice !== 100);
   if (ko) {
     const msg = (ko.stderr.trim().split('\n').filter(Boolean).pop() || `dnf ha risposto con codice ${ko.codice}`).slice(0, 300);
-    ultimaVerifica = { letto: new Date().toISOString(), pacchetti: [], riavvio: null, errore: msg };
+    ultimaVerifica = { letto: new Date().toISOString(), pacchetti: [], riavvio: null, errore: msg, repoSaltati };
     return ultimaVerifica;
   }
   const diSicurezza = new Set(pacchettiDa(sic.stdout).map((p) => `${p.nome}.${p.arch}`));
   const pacchetti = pacchettiDa(tutti.stdout).map((p) => ({ ...p, sicurezza: diSicurezza.has(`${p.nome}.${p.arch}`) }));
-  ultimaVerifica = { letto: new Date().toISOString(), pacchetti, riavvio: await riavvioNecessario(), errore: null };
+  ultimaVerifica = { letto: new Date().toISOString(), pacchetti, riavvio: await riavvioNecessario(), errore: null, repoSaltati };
   return ultimaVerifica;
 }
 
@@ -530,7 +590,7 @@ router.get('/aggiornamenti', requireAuth, requireMonitorAccess, async (req, res)
     const verifica = req.query.verifica === '1' && !installazione?.inCorso
       ? await verificaAggiornamenti()
       : ultimaVerifica;
-    res.json({ verifica, installazione, riavvioProgrammato });
+    res.json({ verifica, installazione, riavvioProgrammato, repository: elencoRepository() });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -547,7 +607,7 @@ router.post('/aggiornamenti/applica', requireAuth, requireMonitorAccess, async (
     if (!IS_LINUX) return res.status(501).json({ error: 'Disponibile solo sulla VM.' });
     if (statoInstallazione()?.inCorso) return res.status(409).json({ error: 'Un\'installazione è già in corso.' });
     const fd = fs.openSync(AGG_LOG, 'w');
-    const figlio = spawn('sh', ['-c', 'sudo -n dnf upgrade -y 2>&1; echo "__ESITO__ $?"'],
+    const figlio = spawn('sh', ['-c', 'sudo -n dnf upgrade -y "$@" 2>&1; echo "__ESITO__ $?"', 'sh', ...opzioniRepoSaltabili()],
       { detached: true, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
     figlio.unref();
@@ -560,6 +620,38 @@ router.post('/aggiornamenti/applica', requireAuth, requireMonitorAccess, async (
   } catch (error) {
     traccia('ko', String(error.message).slice(0, 1000));
     res.status(500).json({ error: `Avvio non riuscito: ${error.message}` });
+  }
+});
+
+// Attiva o disattiva un repository di dnf (POST: solo admin PROJEXA). Solo quelli già presenti
+// sulla VM; mai quelli di Oracle Linux, e quelli di prova/debug/sorgenti non si possono attivare.
+// Non tocca i pacchetti installati. Resta nel log degli accessi (evento aggiornamento_sistema).
+router.post('/aggiornamenti/repository', requireAuth, requireMonitorAccess, express.json(), async (req, res) => {
+  const id = String(req.body?.id || '').trim();
+  const attivo = req.body?.attivo;
+  const traccia = (esito, dettaglio) => registraAccesso(req, {
+    evento: 'aggiornamento_sistema', esito, userId: req.user.user_id, email: req.user.email,
+    tenantId: req.user.tenant_id, dettaglio
+  });
+  try {
+    if (!IS_LINUX) return res.status(501).json({ error: 'Disponibile solo sulla VM.' });
+    if (typeof attivo !== 'boolean') return res.status(400).json({ error: 'Stato del repository non valido' });
+    const repo = elencoRepository().find((r) => r.id === id);
+    if (!repo) return res.status(404).json({ error: 'Repository non trovato sulla VM' });
+    if (repo.protetto) return res.status(400).json({ error: `«${id}» è un repository di Oracle Linux: non si modifica da questa pagina.` });
+    if (attivo && repo.tecnico) return res.status(400).json({ error: `«${id}» è un repository di prova, debug o sorgenti: non si attiva da questa pagina.` });
+    if (statoInstallazione()?.inCorso) return res.status(409).json({ error: 'Installazione degli aggiornamenti in corso: riprova quando è finita.' });
+    const azione = attivo ? 'attivato' : 'disattivato';
+    const r = await sudoDnf(['config-manager', attivo ? '--set-enabled' : '--set-disabled', id], 60000);
+    if (r.codice !== 0) throw new Error((r.stderr.trim().split('\n').filter(Boolean).pop() || `dnf ha risposto con codice ${r.codice}`).slice(0, 300));
+    if (elencoRepository().find((x) => x.id === id)?.attivo !== attivo) throw new Error('dnf non ha modificato il repository');
+    ultimaVerifica = null; // la pagina rifà la verifica
+    console.log(`[AGGIORNAMENTI] Repository ${id} ${azione} da ${req.user.email}`);
+    traccia('ok', `repository ${id} ${azione}`);
+    res.json({ ok: true, id, attivo });
+  } catch (error) {
+    traccia('ko', `repository ${id}: ${error.message}`.slice(0, 1000));
+    res.status(500).json({ error: `Modifica del repository non riuscita: ${error.message}` });
   }
 });
 

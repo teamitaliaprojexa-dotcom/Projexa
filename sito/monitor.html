@@ -230,6 +230,10 @@
         #tab-ag .b-ker { background: var(--warn-bg); color: var(--warn); }
         #tab-ag .avviso { background: var(--warn-bg); color: var(--warn); border-radius: 8px; padding: 0.6rem 0.8rem; font-size: 0.85rem; margin-bottom: 0.75rem; }
         #tab-ag .avviso code, #tab-ag .small code { background: rgba(0,0,0,0.06); padding: 0.05rem 0.3rem; border-radius: 4px; font-size: 0.8rem; word-break: break-all; }
+        #tab-ag .avviso.riga { display: flex; flex-wrap: wrap; gap: 0.6rem 1rem; align-items: center; justify-content: space-between; }
+        #tab-ag .btn.btn-sm { padding: 0.35rem 0.65rem; font-size: 0.8rem; border-radius: 6px; white-space: nowrap; }
+        #tab-ag .b-on { background: #DCFCE7; color: var(--good); }
+        #tab-ag .b-off { background: #F3F4F6; color: var(--muted); }
         #tab-ag pre { background: #111827; color: #E5E7EB; border-radius: 8px; padding: 0.75rem; font-size: 0.75rem; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
         #tab-ag .denied { text-align: center; padding: 3rem 1rem; color: var(--muted); }
         #tab-ag .denied i { font-size: 2rem; color: #9CA3AF; margin-bottom: 0.75rem; display: block; }
@@ -564,6 +568,17 @@
                         <div class="table-wrap"><table>
                             <thead><tr><th>Pacchetto</th><th>Nuova versione</th><th>Repository</th><th></th></tr></thead>
                             <tbody id="ag-righe"></tbody>
+                        </table></div>
+                    </div>
+                    <div class="card" id="ag-repoCard" style="display: none;">
+                        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; justify-content: space-between;">
+                            <h2><i class="fas fa-database" style="color: var(--muted);"></i> Repository</h2>
+                            <label class="small" style="cursor: pointer;"><input type="checkbox" id="ag-repoTutti"> Mostra anche i disattivati (<span id="ag-repoNOff">0</span>)</label>
+                        </div>
+                        <div class="small" style="margin-bottom: 0.5rem;">Le fonti da cui la VM scarica gli aggiornamenti. Quelle di Oracle Linux non si modificano da qui.</div>
+                        <div class="table-wrap"><table>
+                            <thead><tr><th>Repository</th><th>Descrizione</th><th>Stato</th><th></th></tr></thead>
+                            <tbody id="ag-repoRighe"></tbody>
                         </table></div>
                     </div>
                 </div>
@@ -2141,7 +2156,27 @@
             const headers = (extra) => Object.assign({ 'Authorization': `Bearer ${localStorage.getItem('authToken') || ''}` }, extra || {});
             let dati = null;
             let timer = null;
+            let repoInCorso = false; // modifica di un repository in corso
             let riavvioDal = 0; // ms: riavvio chiesto da questa pagina, in attesa che la VM torni su
+
+            const pulsanteRepo = (id, attiva, fermo) => `<button type="button" class="btn btn-sm" data-write data-repo="${esc(id)}" data-attiva="${attiva ? 1 : 0}"${fermo ? ' disabled' : ''}><i class="fas ${attiva ? 'fa-play' : 'fa-ban'}"></i> ${attiva ? 'Attiva' : 'Disattiva'}</button>`;
+
+            // Tabella dei repository: attivi, più i disattivati a richiesta (esclusi quelli di
+            // Oracle Linux e di prova/debug/sorgenti, che da qui non si possono attivare).
+            function renderRepo(fermo) {
+                const tutti = dati.repository || [];
+                const saltati = new Set((dati.verifica?.repoSaltati || []).map((r) => r.id));
+                const spenti = tutti.filter((r) => !r.attivo && !r.protetto && !r.tecnico);
+                const righe = [...tutti.filter((r) => r.attivo), ...($('repoTutti').checked ? spenti : [])];
+                $('repoCard').style.display = tutti.length ? '' : 'none';
+                $('repoNOff').textContent = String(spenti.length);
+                $('repoRighe').innerHTML = righe.map((r) => {
+                    const stato = !r.attivo ? '<span class="badge b-off">Disattivato</span>'
+                        : saltati.has(r.id) ? '<span class="badge b-ker">Non raggiungibile</span>' : '<span class="badge b-on">Attivo</span>';
+                    return `<tr><td>${esc(r.id)}</td><td class="small">${esc(r.nome)}</td><td>${stato}</td>` +
+                        `<td style="text-align:right">${r.protetto ? '<span class="small">Oracle Linux</span>' : pulsanteRepo(r.id, !r.attivo, fermo)}</td></tr>`;
+                }).join('');
+            }
 
             function render() {
                 const v = dati.verifica;
@@ -2161,7 +2196,14 @@
                 const prog = dati.riavvioProgrammato;
                 if (prog) avvisi.push(`<div class="avviso"><i class="fas fa-power-off"></i> Riavvio della VM programmato alle ${esc(new Date(prog.alle).toLocaleTimeString('it-IT'))}${prog.email ? ` da ${esc(prog.email)}` : ''}: Projexa resta irraggiungibile per 2-3 minuti, la pagina si aggiorna da sola.</div>`);
                 else if (v?.riavvio?.necessario) avvisi.push('<div class="avviso"><i class="fas fa-power-off"></i> Serve un riavvio della VM perché gli aggiornamenti installati (kernel o librerie di sistema) diventino attivi. Fallo quando nessuno sta registrando, con «Riavvia VM».</div>');
+                const attivi = new Set((dati.repository || []).filter((r) => r.attivo && !r.protetto).map((r) => r.id));
+                for (const r of v?.repoSaltati || []) {
+                    if (!attivi.has(r.id)) continue; // già disattivato, o di Oracle Linux (è nell'errore)
+                    avvisi.push(`<div class="avviso riga"><span><i class="fas fa-triangle-exclamation"></i> Repository <code>${esc(r.id)}</code> non raggiungibile${r.codice ? ` (errore ${esc(r.codice)})` : ''}: saltato, gli altri sono stati controllati. ` +
+                        `${r.dismesso ? 'Il server risponde che non esiste: probabilmente è stato dismesso e si può disattivare.' : 'Può essere un problema momentaneo: riprova più tardi prima di disattivarlo.'}</span>${pulsanteRepo(r.id, false, inCorso || repoInCorso)}</div>`);
+                }
                 $('avvisi').innerHTML = avvisi.join('');
+                renderRepo(inCorso || repoInCorso);
                 const rb = $('riavviaBtn');
                 rb.disabled = inCorso || !!prog;
                 rb.classList.toggle('primary', !prog && !!v?.riavvio?.necessario);
@@ -2259,6 +2301,33 @@
                     alert(e.message);
                 }
                 carica(false);
+            });
+
+            $('repoTutti').addEventListener('change', () => { if (dati) render(); });
+            // Pulsanti Attiva / Disattiva: nell'avviso e nella tabella dei repository.
+            $('content').addEventListener('click', async (ev) => {
+                const b = ev.target.closest('[data-repo]');
+                if (!b || repoInCorso) return;
+                const id = b.dataset.repo;
+                const attivo = b.dataset.attiva === '1';
+                if (!confirm(attivo
+                    ? `Attivare il repository «${id}»?\n\nI suoi pacchetti torneranno fra gli aggiornamenti disponibili.`
+                    : `Disattivare il repository «${id}»?\n\nI programmi già installati restano e continuano a funzionare, ma non ricevono più aggiornamenti da questo repository. Si può riattivare in qualsiasi momento da questa pagina.`)) return;
+                repoInCorso = true;
+                render();
+                let fatto = false;
+                try {
+                    const r = await fetch(`${API_URL}/vm-monitor/aggiornamenti/repository`, { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: JSON.stringify({ id, attivo }) });
+                    if (r.status === 401) { window.location.href = 'index.html'; return; }
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) throw new Error(d.error || `Errore ${r.status}`);
+                    fatto = true;
+                } catch (e) {
+                    alert(e.message);
+                } finally {
+                    repoInCorso = false;
+                }
+                carica(fatto); // riuscita: si rifà subito la verifica
             });
 
             let avviata = false;
