@@ -40,6 +40,7 @@ import { kickTranscriptionWorker, speakerName, stripMarkdown } from './jobs/meet
 import { rottaAi, avviaLavoriAi } from './jobs/aiLavori.js';
 import { riprendiFileRiunioni } from './jobs/filaRiunione.js';
 import { completaDopoRiavvio } from './jobs/aggiornamentiVm.js';
+import { avviaControlloInattivita } from './jobs/inattivitaVm.js';
 import { infoAi } from './config/aiFunzioni.js';
 import aiLavoriRoutes from './routes/aiLavori.js';
 import { askAiProvider } from './routes/ai.js';
@@ -13348,6 +13349,8 @@ const httpServer = app.listen(PORT, () => {
   // VM riavviata dagli aggiornamenti automatici (jobs/aggiornamentiVm.js): controllo dei servizi
   // e notifica in campanella, solo se il riavvio l'ha fatto quel job.
   completaDopoRiavvio();
+  // Avviso (campanella ed email) se la VM si avvicina alla soglia di inattività di Oracle.
+  if (schedulerAttivo()) avviaControlloInattivita();
 });
 // WebSocket dell'Assistente PM: audio della riunione dal browser, suggerimenti verso il browser.
 attaccaAssistenteLive(httpServer);
