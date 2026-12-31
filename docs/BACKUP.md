@@ -1,7 +1,7 @@
 # Backup dei database
 
 Ogni notte alle 04:30 (ora italiana) la VM Oracle salva i 4 database
-Postgres (locali sulla VM dal 2026-09-27, vedi `docs/DATABASE.md`) nell'Object Storage di Oracle (Always Free, 20 GB).
+Postgres (locali sulla VM dal 2026-09-27, vedi `docs/DATABASE.md`) nell'Object Storage di Oracle (gratis fino a 10 GB con account Pay As You Go).
 
 Dal 2026-10-01 il backup e la copia notturna VM → staging Neon (`sync-staging.sh`, alle 05:30)
 li lancia lo **schedulatore del backend** (tabella `job_schedules`, job `backup_db` e

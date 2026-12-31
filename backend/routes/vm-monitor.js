@@ -329,13 +329,13 @@ router.get('/status', requireAuth, requireMonitorAccess, async (req, res) => {
 // Legge l'elenco degli oggetti con la CLI di Oracle della VM, autenticata come
 // "instance principal" (la stessa del backup, deploy/oracle/backup-db.sh): nessuna chiave
 // nel backend. Il criterio projexa-backup-policy dà accesso SOLO a questo bucket, quindi
-// "utilizzato" è lo spazio di questo bucket; i 20 GB Always Free valgono per tutti i bucket
+// "utilizzato" è lo spazio di questo bucket; i 10 GB gratuiti (classe Standard, account Pay As You Go) valgono per tutti i bucket
 // dell'account (oggi c'è solo questo). La CLI è lenta ad avviarsi (Python): risposta in
 // memoria per 60 s, «Aggiorna» la rilegge.
 const OCI_CLI = process.env.OCI_CLI || '/opt/projexa/oci-venv/bin/oci';
 const STORAGE_BUCKET = process.env.BACKUP_BUCKET || 'projexa-backup';
 const STORAGE_NS = process.env.OCI_NAMESPACE || 'axzmowo31clc';
-const STORAGE_CAPIENZA = Number(process.env.OCI_STORAGE_CAPIENZA_GB || 20) * 1024 ** 3;
+const STORAGE_CAPIENZA = Number(process.env.OCI_STORAGE_CAPIENZA_GB || 10) * 1024 ** 3;
 const STORAGE_CACHE_MS = 60 * 1000;
 let storageCache = null; // { t, dati }
 

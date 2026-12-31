@@ -7,6 +7,11 @@
 // e si riprova al giro dopo: non si perde nulla. Se un invio viene ripetuto, il
 // indice UNIQUE (id_coda, quando) su Oracle scarta i doppioni.
 //
+// Almeno una connessione al giorno anche a coda vuota: dopo 7 giorni senza connessioni
+// Oracle mette in pausa i database Always Free (e dopo 3 mesi di pausa li elimina).
+// Se l'invio non riesce per oltre un'ora: notifica in campanella all'admin PROJEXA
+// (il proprietario della schedulazione aggiornamenti_vm), e un'altra quando riprende.
+//
 // Si attiva SOLO con AUDIT_ORACLE_ENABLED=true e le variabili ORACLE_AUDIT_* nel
 // .env (da impostare solo sulla VM, come JOB_SCHEDULER_ENABLED).
 // Driver: node-oracledb in modalità "thin" (JavaScript puro, niente Instant Client).
@@ -15,11 +20,14 @@
 import oracledb from 'oracledb';
 import db from '../config/database.js';
 import { decryptDeep } from '../config/crypto.js';
-import { notificheDaVariazioni } from './notifiche.js';
+import { notificheDaVariazioni, notificaSistema } from './notifiche.js';
 
 const TICK_MS = 60 * 1000;
 const LOTTO = 500;          // righe per invio
 const LOTTI_PER_GIRO = 40;  // dopo un'interruzione recupera fino a 20.000 righe al minuto
+const CONTATTO_MS = 20 * 3600 * 1000;       // connessione di mantenimento a coda vuota
+const BLOCCO_MS = 60 * 60 * 1000;           // invio fermo da oltre: si avvisa
+const RIPETI_AVVISO_MS = 24 * 3600 * 1000;  // blocco che continua: un avviso al giorno
 const SCHEMA = (process.env.ORACLE_AUDIT_SCHEMA || 'AUDIT_OWNER').toUpperCase();
 
 let poolOracle = null;
@@ -27,6 +35,9 @@ let giroInCorso = false;
 let ultimoErrore = '';
 let ultimoInvio = null;   // ultimo giro riuscito (anche senza righe)
 let righeInviate = 0;     // righe inviate dall'avvio del backend
+let ultimoContatto = 0;   // ms: ultima connessione riuscita a Oracle
+let ultimoOk = Date.now(); // ms: ultimo giro riuscito (all'avvio: adesso)
+let ultimoAvviso = 0;     // ms: ultima notifica di blocco (0 = nessun blocco segnalato)
 
 export function auditOracleAttivo() {
   return String(process.env.AUDIT_ORACLE_ENABLED || '').toLowerCase() === 'true';
@@ -255,6 +266,7 @@ async function inviaLotto() {
         inviate = rows.filter((r) => r.tipo !== 'email');
       }
       await conn.commit();
+      ultimoContatto = Date.now();
     } catch (e) {
       await conn.rollback().catch(() => {});
       throw e;
@@ -278,6 +290,49 @@ async function inviaLotto() {
   }
 }
 
+// Connessione di mantenimento: solo se non ce n'è stata una nelle ultime 20 ore.
+async function mantieniAttivo() {
+  if (Date.now() - ultimoContatto < CONTATTO_MS) return;
+  const conn = await (await getPoolOracle()).getConnection();
+  try {
+    await conn.execute('SELECT 1 FROM dual');
+    ultimoContatto = Date.now();
+  } finally {
+    await conn.close().catch(() => {});
+  }
+}
+
+async function avvisaAdmin(titolo, messaggio) {
+  const { rows } = await db.query(
+    `SELECT tenant_id, utente_config FROM job_schedules
+      WHERE job IN ('aggiornamenti_vm', 'pulizia_vm', 'backup_db') AND utente_config IS NOT NULL
+      ORDER BY (job = 'aggiornamenti_vm') DESC LIMIT 1`
+  );
+  if (!rows[0]) return;
+  await notificaSistema({ tenantId: rows[0].tenant_id, userId: rows[0].utente_config, titolo, messaggio });
+}
+
+// Separato dal giro: si accorge anche di un giro rimasto appeso senza dare errore.
+async function controllaBlocco() {
+  const ora = Date.now();
+  try {
+    if (ora - ultimoOk < BLOCCO_MS) {
+      if (!ultimoAvviso) return;
+      ultimoAvviso = 0;
+      await avvisaAdmin('Log su Oracle: invio ripreso', 'L\'invio del registro (accessi, modifiche, email) a Oracle funziona di nuovo.');
+      return;
+    }
+    if (ora - ultimoAvviso < RIPETI_AVVISO_MS) return;
+    ultimoAvviso = ora;
+    const dal = new Date(ultimoOk).toLocaleString('it-IT', { timeZone: 'Europe/Rome', dateStyle: 'short', timeStyle: 'short' });
+    await avvisaAdmin('Log su Oracle: invio fermo',
+      `Il registro (accessi, modifiche, email) non arriva a Oracle dal ${dal}. Le righe restano in coda sulla VM e non si perdono. ` +
+      `Controlla nella console Oracle che il database sia attivo (se è in pausa: Start). Errore: ${ultimoErrore || 'nessuna risposta'}`);
+  } catch (e) {
+    console.error('[AUDIT] Avviso sullo stato dell\'invio non riuscito:', e.message);
+  }
+}
+
 async function giro() {
   if (giroInCorso) return;
   giroInCorso = true;
@@ -288,9 +343,11 @@ async function giro() {
       inviate += n;
       if (n < LOTTO) break;
     }
+    await mantieniAttivo();
     if (ultimoErrore) console.log(`[AUDIT] Invio a Oracle ripreso (${inviate} righe inviate)`);
     ultimoErrore = '';
     ultimoInvio = new Date();
+    ultimoOk = Date.now();
     righeInviate += inviate;
   } catch (e) {
     const msg = e.code === '42P01'
@@ -329,4 +386,5 @@ export function avviaInvioAudit() {
   console.log('[AUDIT] Invio dei log a Oracle attivo: ogni minuto');
   setTimeout(giro, 20 * 1000);
   setInterval(giro, TICK_MS);
+  setInterval(controllaBlocco, TICK_MS);
 }

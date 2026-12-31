@@ -2053,13 +2053,13 @@
                 const mens = gruppi.filter((g) => g.tipo === 'month');
                 $('intro').textContent = `Bucket ${d.bucket}: backup notturni dei 4 database (giornalieri per ${d.conservazione.giornalieri} giorni, mensili per ${d.conservazione.mensili} mesi).`;
                 $('tiles').innerHTML = [
-                    tile('Capienza', dimensione(d.capienza), 'Always Free'),
+                    tile('Capienza', dimensione(d.capienza), 'soglia gratuita'),
                     tile('Utilizzato', dimensione(d.usato), `${d.oggetti.length} file`),
                     tile('Disponibile', perDifetto(d.disponibile), `${pct(100 - perc, true)} libero`),
                     tile('Ultimo backup', giorn.length ? giorn[0].chiave.split('/')[1].split('-').reverse().join('/') : '–', giorn.length ? dimensione(giorn[0].byte) : 'nessun backup giornaliero')
                 ].join('');
                 $('uso').innerHTML = `<div class="meter${perc >= 90 ? ' bad' : perc >= 75 ? ' warn' : ''}"><span style="width:${Math.min(100, perc).toFixed(2)}%"></span></div>` +
-                    `<div class="small">${pct(perc)} della capienza in uso. I 20 GB gratuiti valgono per tutto l'Object Storage dell'account: qui si vede il bucket dei backup, l'unico che la VM può leggere.</div>`;
+                    `<div class="small">${pct(perc)} della capienza in uso. I ${dimensione(d.capienza)} gratuiti valgono per tutto l'Object Storage dell'account (oltre si paga la differenza): qui si vede il bucket dei backup, l'unico che la VM può leggere.</div>`;
                 const media = giorn.length ? giorn.reduce((s, g) => s + g.byte, 0) / giorn.length : 0;
                 $('riepilogo').textContent = gruppi.length
                     ? `Backup giornalieri: ${giorn.length}${giorn.length ? ` (dal ${giorn[giorn.length - 1].chiave.split('/')[1].split('-').reverse().join('/')} al ${giorn[0].chiave.split('/')[1].split('-').reverse().join('/')}, in media ${dimensione(media)} a notte)` : ''} · mensili: ${mens.length}. Clic su una cartella per vedere i file.` +
